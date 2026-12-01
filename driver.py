@@ -232,16 +232,16 @@ def make_template():
     ready = wait_event("tmpl", "ready")
     time.sleep(2)  # let boot-time work settle before freezing
     api(vm, "PATCH", "/vm", {"state": "Paused"})
+    pause_wall_ns = time.time_ns()
     t = time.monotonic_ns()
     api(vm, "PUT", "/snapshot/create",
         {"snapshot_type": "Full", "snapshot_path": f"{SNAP}/vmstate", "mem_file_path": f"{SNAP}/mem"})
     create_ms = ms(t, time.monotonic_ns())
-    snap_wall_ns = time.time_ns()
     vm.kill()
 
     def size(p):
         st = os.stat(p)
-        return {"apparent_mib": round(st.st_size / 2**20, 1), "on_disk_mib": round(st.st_blocks * 512 / 2**20, 1)}
+        return {"apparent_mib": round(st.st_size / 2**20, 3), "on_disk_mib": round(st.st_blocks * 512 / 2**20, 3)}
 
     def count(path, needle):
         n, pos = 0, 0
@@ -253,7 +253,7 @@ def make_template():
     return {
         "disk": disk,
         "ready": ready,
-        "snap_wall_ns": snap_wall_ns,
+        "pause_wall_ns": pause_wall_ns,
         "report": {
             "guest_memory_mib": MEM_MIB,
             "snapshot_create_ms": create_ms,
@@ -292,7 +292,7 @@ def restore(tmpl, ns, name):
         "state_survived": ev["nonce"] == tmpl["ready"]["nonce"] and ev["prepared"] == tmpl["ready"]["prepared"],
         "identity_correct": ev.get("session") == name and ev.get("token") == f"tok-{name}",
         "guest_clock_behind_s": round((ev["_host_wall_ns"] - ev["wall_ns"]) / 1e9, 2),
-        "since_snapshot_s": round((ev["_host_wall_ns"] - tmpl["snap_wall_ns"]) / 1e9, 2),
+        "since_pause_s": round((ev["_host_wall_ns"] - tmpl["pause_wall_ns"]) / 1e9, 2),
     }
     return rec, vm, ev
 
@@ -406,9 +406,9 @@ def summary(r):
         f"- State from before the snapshot survived: {ok('state_survived')} restores.",
         f"- Clone registered under its injected identity: {ok('identity_correct')} restores.",
         f"- Guest clock behind host after restore: {r['restore'][-1]['guest_clock_behind_s']} s "
-        f"({r['restore'][-1]['since_snapshot_s']} s after the snapshot was taken).",
+        f"({r['restore'][-1]['since_pause_s']} s after the template was paused).",
         f"- Snapshot of a {s['guest_memory_mib']} MiB guest: memory file {s['memory_file']['apparent_mib']} MiB "
-        f"({s['memory_file']['on_disk_mib']} MiB on disk), state file {s['state_file']['apparent_mib']} MiB, "
+        f"({s['memory_file']['on_disk_mib']} MiB on disk), state file {round(s['state_file']['apparent_mib'] * 1024)} KiB, "
         f"created in {s['snapshot_create_ms']} ms.",
         f"- Build secret copies found after scrubbing: {s['secret_copies_in_memory_file']} in the memory file, "
         f"{s['secret_copies_in_disk_file']} in the disk file.",

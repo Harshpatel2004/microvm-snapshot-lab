@@ -39,7 +39,8 @@ var (
 	prng       *mrand.Rand // userspace generator seeded before any snapshot
 )
 
-func mmdsGet() (map[string]any, bool) {
+// mmdsGet reads one path of the metadata store. A missing path is "not there yet".
+func mmdsGet(path string) (any, bool) {
 	for attempt := 0; attempt < 2; attempt++ {
 		if token == "" {
 			req, _ := http.NewRequest("PUT", mmds+"/latest/api/token", nil)
@@ -55,7 +56,7 @@ func mmdsGet() (map[string]any, bool) {
 			}
 			token = string(b)
 		}
-		req, _ := http.NewRequest("GET", mmds+"/", nil)
+		req, _ := http.NewRequest("GET", mmds+path, nil)
 		req.Header.Set("X-metadata-token", token)
 		req.Header.Set("Accept", "application/json")
 		resp, err := client.Do(req)
@@ -71,9 +72,9 @@ func mmdsGet() (map[string]any, bool) {
 		if resp.StatusCode != 200 {
 			return nil, false
 		}
-		var m map[string]any
-		json.Unmarshal(b, &m)
-		return m, true
+		var v any
+		json.Unmarshal(b, &v)
+		return v, true
 	}
 	return nil, false
 }
@@ -128,8 +129,8 @@ func main() {
 	var md map[string]any
 	for {
 		exec.Command("ip", "route", "replace", "169.254.169.254", "dev", "eth0").Run()
-		var ok bool
-		if md, ok = mmdsGet(); ok {
+		if v, ok := mmdsGet("/"); ok {
+			md, _ = v.(map[string]any)
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -146,10 +147,11 @@ func main() {
 	exec.Command("sync").Run()
 	send(facts("ready"))
 
+	// Poll only the session path, so the build credential is read exactly once.
 	last := ""
 	for {
-		if md, ok := mmdsGet(); ok {
-			if s, ok := md["session"].(map[string]any); ok {
+		if v, ok := mmdsGet("/session"); ok {
+			if s, ok := v.(map[string]any); ok {
 				name, _ := s["name"].(string)
 				if name != "" && name != last {
 					exec.Command("ip", "neigh", "flush", "dev", "eth0").Run()
