@@ -8,6 +8,9 @@ on:
         type: choice
         options: [smoke, full]
         default: smoke
+      mem_mib:
+        description: "Guest memory in MiB."
+        default: "512"
 
 permissions:
   contents: read
@@ -104,7 +107,7 @@ jobs:
           sudo mkfs.ext4 -q -d squashfs-root -F rootfs.base.ext4
 
       - name: Run the lab
-        run: sudo env "LAB_DIR=$LAB_DIR" python3 driver.py "${{ inputs.stage }}"
+        run: sudo env "LAB_DIR=$LAB_DIR" "LAB_MEM_MIB=${{ inputs.mem_mib }}" python3 driver.py "${{ inputs.stage }}"
 
       - name: Publish the summary
         if: always()
@@ -114,6 +117,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: lab-results-${{ inputs.stage }}
+          name: lab-results-${{ inputs.stage }}-${{ inputs.mem_mib }}
           path: /srv/lab/out/
           if-no-files-found: ignore

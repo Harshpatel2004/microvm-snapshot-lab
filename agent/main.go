@@ -139,6 +139,7 @@ func main() {
 	// Stand-in for prepare: use a build credential, then scrub what can be scrubbed.
 	if s, ok := md["build_secret"].(string); ok {
 		os.WriteFile("/root/.build_secret", []byte(s), 0o600)
+		exec.Command("sync").Run() // make sure it really reached the disk before the delete
 		os.ReadFile("/root/.build_secret")
 		os.Remove("/root/.build_secret")
 	}

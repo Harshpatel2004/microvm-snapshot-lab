@@ -30,9 +30,10 @@ It needs a Linux host with `/dev/kvm`. The workflow in
 ## Reading the results
 
 Timings come from a shared x86 runner under nested virtualization. They do not
-predict bare metal or arm64. The pass or fail checks do transfer, with one
-exception: an x86 guest on a 6.1 kernel is told to reseed its random-number
-generator after a restore, and an arm64 guest on 6.1 is not.
+predict bare metal or arm64. The pass or fail checks do transfer. The guest
+runs Firecracker's CI kernel (6.18 at the time of writing), which is told to
+reseed its random-number generator after a restore on both x86 and arm64.
+Only x86 has been run.
 
 ## Not covered
 

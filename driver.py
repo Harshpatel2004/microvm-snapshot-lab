@@ -31,7 +31,7 @@ SNAP = f"{LAB}/snap"
 TAP_IP, PORT = "172.16.0.1", 9000
 GUEST_MAC = "06:00:AC:10:00:02"  # the rootfs derives 172.16.0.2 from this
 TAP_MAC = "02:FC:00:00:00:01"  # same in every namespace, so a clone's ARP entry stays valid
-MEM_MIB, VCPUS = 512, 1
+MEM_MIB, VCPUS = int(os.environ.get("LAB_MEM_MIB", "512")), 1
 SECRET = "LABSECRET-" + secrets.token_hex(12)
 
 events = queue.Queue()
@@ -131,12 +131,14 @@ class UnixConn(http.client.HTTPConnection):
 
 def api(vm, method, path, body=None):
     c = UnixConn(vm.sock)
-    c.request(method, path, json.dumps(body), {"Content-Type": "application/json", "Accept": "application/json"})
+    c.request(method, path, None if body is None else json.dumps(body),
+              {"Content-Type": "application/json", "Accept": "application/json"})
     r = c.getresponse()
     data = r.read().decode()
     c.close()
     if r.status >= 300:
         raise RuntimeError(f"{vm.name}: {method} {path} -> {r.status} {data}")
+    return data
 
 
 def copy_disk(src, dst):
@@ -282,6 +284,7 @@ def restore(tmpl, ns, name, clock_realtime=False, precopied=False):
         load["clock_realtime"] = True  # x86 only: advance the guest clock on load
     api(vm, "PUT", "/snapshot/load", load)
     t_loaded = time.monotonic_ns()
+    store_after_load = api(vm, "GET", "/mmds").strip()
     api(vm, "PUT", "/mmds", {"session": {"name": name, "token": f"tok-{name}"}})
     api(vm, "PATCH", "/vm", {"state": "Resumed"})
     t_resumed = time.monotonic_ns()
@@ -295,6 +298,7 @@ def restore(tmpl, ns, name, clock_realtime=False, precopied=False):
         "total_to_registered_ms": ms(t0, ev["_t"]),
         "state_survived": ev["nonce"] == tmpl["ready"]["nonce"] and ev["prepared"] == tmpl["ready"]["prepared"],
         "identity_correct": ev.get("session") == name and ev.get("token") == f"tok-{name}",
+        "metadata_store_after_load": store_after_load,
         "guest_clock_behind_s": round((ev["_host_wall_ns"] - ev["wall_ns"]) / 1e9, 2),
         "since_pause_s": round((ev["_host_wall_ns"] - tmpl["pause_wall_ns"]) / 1e9, 2),
     }
@@ -377,6 +381,14 @@ def main(stage):
         for vm in clones:
             vm.kill()
 
+        # Restores with the host page cache dropped first, so the memory file comes from disk.
+        res["restore_cold_cache"] = []
+        for i in range(3):
+            sh("sync; echo 3 > /proc/sys/vm/drop_caches")
+            rec, vm, _ = restore(tmpl, "r", f"coldcache-{i}")
+            res["restore_cold_cache"].append(rec)
+            vm.kill()
+
         # The same restore with the x86-only clock option.
         rec, vm, _ = restore(tmpl, "r", "clockfix", clock_realtime=True)
         res["clock_realtime"] = {"guest_clock_behind_s": rec["guest_clock_behind_s"], "since_pause_s": rec["since_pause_s"]}
@@ -449,9 +461,17 @@ def summary(r):
         lines += [
             "",
             f"- {d['clones']} idle clones of one snapshot, {d['guest_memory_mib_each']} MiB guest memory each: "
-            f"host available memory fell {d['host_available_drop_mib']} MiB. Per clone, median proportional "
+            f"host available memory fell {d['host_available_drop_mib']} MiB. Per clone, median resident "
+            f"{d['rss_mib_each']['median']} MiB, proportional "
             f"memory {d['pss_mib_each']['median']} MiB, private dirty {d['private_dirty_mib_each']['median']} MiB.",
         ]
+    stores = sorted({c["metadata_store_after_load"] for c in r["restore"]})
+    lines.append(f"- Metadata store read back after load, before the identity write: {stores}.")
+    if "restore_cold_cache" in r:
+        x = spread([c["total_to_registered_ms"] for c in r["restore_cold_cache"]])
+        y = spread([c["resume_to_registered_ms"] for c in r["restore_cold_cache"]])
+        lines.append(f"- Restore with the host page cache dropped first (n={x['n']}): {x['min']} to {x['max']} ms to "
+                     f"registered (median {x['median']}); resume to registered median {y['median']} ms.")
     if "clock_realtime" in r:
         c = r["clock_realtime"]
         lines.append(f"- With `clock_realtime` on load: guest clock behind host {c['guest_clock_behind_s']} s "
