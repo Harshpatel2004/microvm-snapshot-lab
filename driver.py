@@ -36,6 +36,7 @@ SECRET = "LABSECRET-" + secrets.token_hex(12)
 
 events = queue.Queue()
 pending = []
+pending_lock = threading.Lock()
 vms, namespaces = [], []
 
 
@@ -103,19 +104,19 @@ def netns_up(ns):
 
 
 def wait_event(ns, kind, session=None, timeout=90):
+    """Safe to call from several threads. Event times are stamped by the listener, not here."""
     end = time.monotonic() + timeout
     while True:
-        for ev in pending:
-            if ev["_ns"] == ns and ev["event"] == kind and (session is None or ev.get("session") == session):
-                pending.remove(ev)
-                return ev
-        left = end - time.monotonic()
-        if left <= 0:
+        with pending_lock:
+            while not events.empty():
+                pending.append(events.get())
+            for ev in pending:
+                if ev["_ns"] == ns and ev["event"] == kind and (session is None or ev.get("session") == session):
+                    pending.remove(ev)
+                    return ev
+        if time.monotonic() > end:
             raise TimeoutError(f"no '{kind}' event from namespace {ns} (session {session})")
-        try:
-            pending.append(events.get(timeout=left))
-        except queue.Empty:
-            pass
+        time.sleep(0.0005)
 
 
 class UnixConn(http.client.HTTPConnection):
@@ -266,17 +267,20 @@ def make_template():
     }
 
 
-def restore(tmpl, ns, name):
-    """Restore one clone, give it an identity, wait for it to register. Returns (record, vm)."""
+def restore(tmpl, ns, name, clock_realtime=False, precopied=False):
+    """Restore one clone, give it an identity, wait for it to register. Returns (record, vm, event)."""
     disk = f"{LAB}/vm/{name}.ext4"
-    copy_ms = copy_disk(tmpl["disk"], disk)
+    copy_ms = 0 if precopied else copy_disk(tmpl["disk"], disk)
     t0 = time.monotonic_ns()
     vm = VM(ns, name, disk)
-    api(vm, "PUT", "/snapshot/load", {
+    load = {
         "snapshot_path": f"{SNAP}/vmstate",
         "mem_backend": {"backend_path": f"{SNAP}/mem", "backend_type": "File"},
         "resume_vm": False,
-    })
+    }
+    if clock_realtime:
+        load["clock_realtime"] = True  # x86 only: advance the guest clock on load
+    api(vm, "PUT", "/snapshot/load", load)
     t_loaded = time.monotonic_ns()
     api(vm, "PUT", "/mmds", {"session": {"name": name, "token": f"tok-{name}"}})
     api(vm, "PATCH", "/vm", {"state": "Resumed"})
@@ -370,6 +374,29 @@ def main(stage):
             "private_dirty_mib_each": spread([round(p["Private_Dirty"] / 1024, 1) for p in per]),
         }
 
+        for vm in clones:
+            vm.kill()
+
+        # The same restore with the x86-only clock option.
+        rec, vm, _ = restore(tmpl, "r", "clockfix", clock_realtime=True)
+        res["clock_realtime"] = {"guest_clock_behind_s": rec["guest_clock_behind_s"], "since_pause_s": rec["since_pause_s"]}
+        vm.kill()
+
+        # Eight restores started at the same moment, disks copied beforehand.
+        burst = []
+        for i in range(n):
+            netns_up(f"b{i}")
+            copy_disk(tmpl["disk"], f"{LAB}/vm/burst-{i}.ext4")
+
+        def one(i):
+            burst.append(restore(tmpl, f"b{i}", f"burst-{i}", precopied=True)[0]["total_to_registered_ms"])
+
+        t = time.monotonic_ns()
+        threads = [threading.Thread(target=one, args=(i,)) for i in range(n)]
+        [th.start() for th in threads]
+        [th.join() for th in threads]
+        res["burst"] = {"clones": n, "all_registered_ms": ms(t, time.monotonic_ns()), "each_ms": spread(burst)}
+
     with open(f"{OUT}/results.json", "w") as f:
         json.dump(res, f, indent=2)
     with open(f"{OUT}/summary.md", "w") as f:
@@ -425,6 +452,14 @@ def summary(r):
             f"host available memory fell {d['host_available_drop_mib']} MiB. Per clone, median proportional "
             f"memory {d['pss_mib_each']['median']} MiB, private dirty {d['private_dirty_mib_each']['median']} MiB.",
         ]
+    if "clock_realtime" in r:
+        c = r["clock_realtime"]
+        lines.append(f"- With `clock_realtime` on load: guest clock behind host {c['guest_clock_behind_s']} s "
+                     f"({c['since_pause_s']} s after the template was paused).")
+    if "burst" in r:
+        b = r["burst"]
+        lines.append(f"- {b['clones']} restores started together: all registered in {b['all_registered_ms']} ms; "
+                     f"each took {b['each_ms']['min']} to {b['each_ms']['max']} ms (median {b['each_ms']['median']}).")
     return "\n".join(lines) + "\n"
 
 
