@@ -1,0 +1,119 @@
+name: Firecracker snapshot lab
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: "smoke = one boot, one snapshot, one restore. full = repeats, twin clones, memory."
+        type: choice
+        options: [smoke, full]
+        default: smoke
+
+permissions:
+  contents: read
+
+jobs:
+  lab:
+    # x86 hosted runners expose /dev/kvm. The arm64 hosted fleet does not.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      FIRECRACKER: v1.18.0
+      LAB_DIR: /srv/lab
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Enable KVM
+        run: |
+          # Rule from GitHub's changelog of 2 April 2024.
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          if [[ ! -c /dev/kvm ]]; then
+            echo "::error::/dev/kvm is not present on this runner"
+            exit 1
+          fi
+          ls -l /dev/kvm
+
+      - name: Host facts
+        run: |
+          grep -m1 'model name' /proc/cpuinfo
+          systemd-detect-virt || true
+          uname -a
+          nproc
+          free -m
+          grep -c -E 'vmx|svm' /proc/cpuinfo || true
+
+      - name: Install Firecracker, verified against the release checksum
+        run: |
+          set -euo pipefail
+          sudo mkdir -p "$LAB_DIR" && sudo chown "$USER" "$LAB_DIR"
+          cd "$LAB_DIR"
+          arch="$(uname -m)"
+          tgz="firecracker-${FIRECRACKER}-${arch}.tgz"
+          url="https://github.com/firecracker-microvm/firecracker/releases/download/${FIRECRACKER}"
+          curl -fsSLO "${url}/${tgz}"
+          curl -fsSLO "${url}/${tgz}.sha256.txt"
+          sha256sum -c "${tgz}.sha256.txt"
+          tar -xzf "${tgz}"
+          mv "release-${FIRECRACKER}-${arch}/firecracker-${FIRECRACKER}-${arch}" firecracker
+          ./firecracker --version
+
+      - name: Fetch the guest kernel and rootfs from Firecracker's CI bucket
+        run: |
+          set -euo pipefail
+          cd "$LAB_DIR"
+          # The listing recipe from Firecracker's getting-started guide.
+          arch="$(uname -m)"
+          s3="https://s3.amazonaws.com/spec.ccfc.min"
+          prefix=$(curl -fsSL "$s3?list-type=2&prefix=firecracker-ci/&delimiter=/" \
+            | grep -oP "(?<=<Prefix>)firecracker-ci/[0-9]{8}-[^/]+/(?=</Prefix>)" | sort | tail -1)
+          kernel_key=$(curl -fsSL "$s3?list-type=2&prefix=${prefix}${arch}/vmlinux-" \
+            | grep -oP "(?<=<Key>)(${prefix}${arch}/vmlinux-[0-9]+\.[0-9]+\.[0-9]{1,3})(?=</Key>)" | sort -V | tail -1)
+          rootfs_key=$(curl -fsSL "$s3?list-type=2&prefix=${prefix}${arch}/ubuntu-" \
+            | grep -oP "(?<=<Key>)(${prefix}${arch}/ubuntu-[0-9]+\.[0-9]+\.squashfs)(?=</Key>)" | sort -V | tail -1)
+          echo "kernel: $kernel_key"
+          echo "rootfs: $rootfs_key"
+          curl -fsSL -o "$(basename "$kernel_key")" "$s3/$kernel_key"
+          ln -sf "$(basename "$kernel_key")" vmlinux
+          curl -fsSL -o rootfs.squashfs "$s3/$rootfs_key"
+
+      - name: Build the guest daemon and the rootfs image
+        run: |
+          set -euo pipefail
+          (cd agent && CGO_ENABLED=0 go build -o "$LAB_DIR/lab-agent" .)
+          cd "$LAB_DIR"
+          sudo apt-get install -y --no-install-recommends squashfs-tools >/dev/null
+          sudo unsquashfs -d squashfs-root rootfs.squashfs >/dev/null
+          sudo install -m 0755 lab-agent squashfs-root/usr/local/bin/lab-agent
+          sudo tee squashfs-root/etc/systemd/system/lab-agent.service >/dev/null <<'EOF'
+          [Unit]
+          Description=Lab stand-in for a session daemon
+
+          [Service]
+          ExecStart=/usr/local/bin/lab-agent
+          Restart=always
+
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+          sudo mkdir -p squashfs-root/etc/systemd/system/multi-user.target.wants
+          sudo ln -sf ../lab-agent.service squashfs-root/etc/systemd/system/multi-user.target.wants/lab-agent.service
+          sudo chown -R root:root squashfs-root
+          truncate -s 1G rootfs.base.ext4
+          sudo mkfs.ext4 -q -d squashfs-root -F rootfs.base.ext4
+
+      - name: Run the lab
+        run: sudo env "LAB_DIR=$LAB_DIR" python3 driver.py "${{ inputs.stage }}"
+
+      - name: Publish the summary
+        if: always()
+        run: |
+          if [[ -f "$LAB_DIR/out/summary.md" ]]; then cat "$LAB_DIR/out/summary.md" >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lab-results-${{ inputs.stage }}
+          path: /srv/lab/out/
+          if-no-files-found: ignore
