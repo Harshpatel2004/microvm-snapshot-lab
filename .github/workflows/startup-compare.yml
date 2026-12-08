@@ -157,6 +157,11 @@ jobs:
         run: |
           set -euo pipefail
           # The script is unpinned; the binary is pinned by INSTALL_K3S_VERSION and checked against its sha256 file.
+          # kata-deploy adds its runtimes as containerd drop-ins and refuses a config that does not import them. k3s
+          # renders its config from this template when it starts; `imports` is top-level, so it goes before the base.
+          d=/var/lib/rancher/k3s/agent/etc/containerd
+          sudo mkdir -p "$d/config.toml.d"
+          printf 'imports = ["%s/config.toml.d/*.toml"]\n{{ template "base" . }}\n' "$d" | sudo tee "$d/config.toml.tmpl"
           curl -fsSL https://get.k3s.io | INSTALL_K3S_VERSION="${{ inputs.k3s_version }}" sh -s - \
             --disable traefik --disable metrics-server --write-kubeconfig-mode 644
           mkdir -p ~/.kube && cp /etc/rancher/k3s/k3s.yaml ~/.kube/config
