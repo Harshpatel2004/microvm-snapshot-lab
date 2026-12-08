@@ -1,0 +1,195 @@
+name: Session start compared (pods, Kata, Firecracker)
+
+# One job on one hosted x86 runner, so every arm shares the machine:
+#   boot only:        runc pod, Kata pods (qemu, clh), Firecracker microVM
+#   boot + prepare:   the same pods, Firecracker cold, Firecracker from a disk the prepare already ran on
+# Every arm starts from one image (node:22-bookworm plus iproute2). Firecracker arms run first, before k3s exists.
+# Snapshot restore is lab.yml's job (about 79 ms there) and is not repeated here. Not yet run.
+
+on:
+  workflow_dispatch:
+    inputs:
+      boot_runs:
+        description: "Runs per arm, boot only."
+        default: "10"
+      prep_runs:
+        description: "Runs per arm, boot plus prepare."
+        default: "3"
+      repo:
+        description: "Repository the prepare clones."
+        default: "https://github.com/microsoft/TypeScript"
+      ref:
+        description: "Tag or branch the prepare checks out."
+        default: "v5.6.3"
+      install:
+        description: "Dependency install the prepare runs in the clone."
+        default: "npm ci --no-audit --no-fund --ignore-scripts"
+      kata_runtimes:
+        description: "Kata RuntimeClasses to compare (kata-fc needs devmapper, not set up here)."
+        default: "kata-qemu,kata-clh"
+      kata_version:
+        description: "Kata release tag; empty takes the latest and records it."
+        default: ""
+      k3s_version:
+        default: "v1.31.4+k3s1"
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      FIRECRACKER: v1.18.0
+      W: /srv/cmp
+      OUT: /srv/cmp/out
+      PREPARE: >-
+        git clone --quiet --depth 1 --branch ${{ inputs.ref }} ${{ inputs.repo }} /workspace/repo
+        && cd /workspace/repo && ${{ inputs.install }}
+      CHECK: >-
+        cd /workspace/repo && git fetch --quiet --depth 1 origin ${{ inputs.ref }}
+        && test -d node_modules
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          [[ -c /dev/kvm ]] || { echo "::error::/dev/kvm is not present on this runner"; exit 1; }
+
+      - name: Host facts
+        id: facts
+        run: |
+          facts="$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs), $(nproc) vCPU, $(free -m | awk '/Mem:/{print $2}') MiB, $(systemd-detect-virt || true), kernel $(uname -r), root fs $(findmnt -no FSTYPE /)"
+          echo "$facts"
+          echo "facts=$facts" >> "$GITHUB_OUTPUT"
+          sudo mkdir -p "$W" "$OUT" && sudo chown "$USER" "$W" "$OUT"
+
+      - name: The shared image
+        run: |
+          printf 'FROM node:22-bookworm\nRUN apt-get update && apt-get install -y --no-install-recommends iproute2 && rm -rf /var/lib/apt/lists/*\n' \
+            | docker build -t lab-base:1 -
+
+      - name: Install Firecracker, verified against the release checksum
+        run: |
+          set -euo pipefail
+          cd "$W"
+          arch="$(uname -m)"
+          tgz="firecracker-${FIRECRACKER}-${arch}.tgz"
+          url="https://github.com/firecracker-microvm/firecracker/releases/download/${FIRECRACKER}"
+          curl -fsSLO "${url}/${tgz}"
+          curl -fsSLO "${url}/${tgz}.sha256.txt"
+          sha256sum -c "${tgz}.sha256.txt"
+          tar -xzf "${tgz}"
+          sudo install -m 0755 "release-${FIRECRACKER}-${arch}/firecracker-${FIRECRACKER}-${arch}" /usr/local/bin/firecracker
+          firecracker --version
+
+      - name: Fetch the guest kernel from Firecracker's CI bucket
+        run: |
+          set -euo pipefail
+          cd "$W"
+          arch="$(uname -m)"
+          s3="https://s3.amazonaws.com/spec.ccfc.min"
+          prefix=$(curl -fsSL "$s3?list-type=2&prefix=firecracker-ci/&delimiter=/" \
+            | grep -oP "(?<=<Prefix>)firecracker-ci/[0-9]{8}-[^/]+/(?=</Prefix>)" | sort | tail -1)
+          key=$(curl -fsSL "$s3?list-type=2&prefix=${prefix}${arch}/vmlinux-" \
+            | grep -oP "(?<=<Key>)(${prefix}${arch}/vmlinux-[0-9]+\.[0-9]+\.[0-9]{1,3})(?=</Key>)" | sort -V | tail -1)
+          echo "kernel: $key"
+          curl -fsSL -o vmlinux "$s3/$key"
+
+      - name: Build the three guest disks
+        run: |
+          set -euo pipefail
+          cd "$W"
+          # disk <name> <container> <command>: the container's tree, plus an /init that brings up the network, runs
+          # the command and powers the guest off.
+          disk() {
+            local name=$1 cid=$2 cmd=$3 tree="$W/tree-$1"
+            sudo rm -rf "$tree" && sudo mkdir -p "$tree"
+            docker export "$cid" | sudo tar -x -C "$tree"
+            sudo tee "$tree/init" >/dev/null <<EOF
+          #!/bin/sh
+          mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev 2>/dev/null
+          mkdir -p /dev/pts /tmp; mount -t devpts devpts /dev/pts 2>/dev/null; mount -t tmpfs tmpfs /tmp
+          ip link set lo up; ip addr add 172.16.0.2/30 dev eth0; ip link set eth0 up; ip route add default via 172.16.0.1
+          echo 'nameserver 8.8.8.8' > /etc/resolv.conf
+          export HOME=/root PATH=/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+          echo LAB_UP
+          if sh -c '$cmd'; then echo LAB_READY; else echo LAB_FAILED; fi
+          sync; echo b > /proc/sysrq-trigger
+          EOF
+            sudo chmod 0755 "$tree/init"
+            truncate -s 8G "$W/$name.ext4"
+            sudo mkfs.ext4 -q -F -d "$tree" "$W/$name.ext4"
+            sudo rm -rf "$tree"
+          }
+          base=$(docker create lab-base:1)
+          disk boot "$base" true
+          disk cold "$base" "$PREPARE"
+          # The prepared disk: the same prepare, run once at build time in the same image.
+          docker run --name prepared --entrypoint sh lab-base:1 -c "$PREPARE"
+          disk prepared prepared "$CHECK"
+          ls -ls "$W"/*.ext4
+
+      - name: Guest network (tap0, NAT out)
+        run: |
+          set -euo pipefail
+          sudo ip tuntap add tap0 mode tap
+          sudo ip addr add 172.16.0.1/30 dev tap0
+          sudo ip link set tap0 up
+          sudo sysctl -qw net.ipv4.ip_forward=1
+          up=$(ip route show default | awk '{print $5; exit}')
+          sudo iptables -t nat -A POSTROUTING -s 172.16.0.0/30 -o "$up" -j MASQUERADE
+          # Docker sets the FORWARD policy to DROP on this runner.
+          sudo iptables -I FORWARD 1 -i tap0 -o "$up" -j ACCEPT
+          sudo iptables -I FORWARD 1 -i "$up" -o tap0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+
+      - name: Firecracker arms
+        run: |
+          sudo env "PATH=$PATH" python3 compare_driver.py fc "$OUT" "${{ inputs.boot_runs }}" "${{ inputs.prep_runs }}" \
+            "$W/vmlinux" "$W/boot.ext4" "$W/cold.ext4" "$W/prepared.ext4"
+          sudo chown -R "$USER" "$OUT"
+
+      - name: Install k3s
+        run: |
+          set -euo pipefail
+          # The script is unpinned; the binary is pinned by INSTALL_K3S_VERSION and checked against its sha256 file.
+          curl -fsSL https://get.k3s.io | INSTALL_K3S_VERSION="${{ inputs.k3s_version }}" sh -s - \
+            --disable traefik --disable metrics-server --write-kubeconfig-mode 644
+          mkdir -p ~/.kube && cp /etc/rancher/k3s/k3s.yaml ~/.kube/config
+          kubectl wait --for=condition=Ready node --all --timeout=180s
+
+      - name: Install Kata with kata-deploy
+        run: |
+          set -euo pipefail
+          v="${{ inputs.kata_version }}"
+          [[ -n "$v" ]] || v=$(curl -fsSL https://api.github.com/repos/kata-containers/kata-containers/releases/latest | jq -r .tag_name)
+          echo "Kata $v" | tee -a "$OUT/versions.txt"
+          helm install kata-deploy oci://ghcr.io/kata-containers/kata-deploy-charts/kata-deploy \
+            --version "$v" --namespace kube-system --set k8sDistribution=k3s --wait --timeout 15m
+          kubectl wait --for=condition=Ready node --all --timeout=300s
+          for _ in $(seq 1 60); do kubectl get runtimeclass kata-qemu >/dev/null 2>&1 && break; sleep 5; done
+          kubectl get runtimeclass
+
+      - name: Load the shared image into k3s
+        run: docker save lab-base:1 | sudo k3s ctr -n k8s.io images import -
+
+      - name: Pod arms
+        run: python3 compare_driver.py pods "$OUT" "${{ inputs.boot_runs }}" "${{ inputs.prep_runs }}" "runc,${{ inputs.kata_runtimes }}" "$PREPARE"
+
+      - name: Report
+        if: always()
+        env:
+          LAB_HOST_FACTS: "Host: ${{ steps.facts.outputs.facts }}; Firecracker ${{ env.FIRECRACKER }}; k3s ${{ inputs.k3s_version }}; prepare: ${{ inputs.repo }}@${{ inputs.ref }}, `${{ inputs.install }}`"
+        run: |
+          python3 compare_driver.py report "$OUT"
+          cat "$OUT/versions.txt" "$OUT/summary.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: startup-compare
+          path: /srv/cmp/out
