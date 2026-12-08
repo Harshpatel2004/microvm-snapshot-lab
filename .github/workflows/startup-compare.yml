@@ -165,12 +165,18 @@ jobs:
           if [[ -n "$sum" ]]; then curl -fsSL "$sum" | awk '{print $1"  '"$f"'"}' | sha256sum -c; else echo "no published checksum; sha256 $(sha256sum "$f" | cut -c1-64)"; fi
           case "$f" in *.zst) sudo tar -C / --use-compress-program=unzstd -xf "$f" ;; *) sudo tar -C / -xJf "$f" ;; esac
           echo "Kata $v ($f)" | tee -a "$OUT/versions.txt"
+          # Kata 4 moved its files; find the shim and each hypervisor's configuration rather than assume paths.
+          find /opt/kata -name 'containerd-shim-kata-v2' -o -name 'configuration*.toml' | sort | tee -a "$OUT/versions.txt"
+          shim=$(find /opt/kata -name 'containerd-shim-kata-v2' | sort | head -n 1)
+          [[ -n "$shim" ]] || { echo "::error::no containerd-shim-kata-v2 under /opt/kata"; exit 1; }
           # One shim per hypervisor, as kata-deploy makes them: Docker resolves io.containerd.kata-<h>.v2 to
           # containerd-shim-kata-<h>-v2 on PATH, and the wrapper points Kata at that hypervisor's configuration.
           for h in qemu clh; do
-            conf=/opt/kata/share/defaults/kata-containers/configuration-$h.toml
-            [[ -f "$conf" ]] || { echo "::warning::no $conf"; continue; }
-            printf '#!/bin/bash\nKATA_CONF_FILE=%s exec /opt/kata/bin/containerd-shim-kata-v2 "$@"\n' "$conf" \
+            conf=$(find /opt/kata -name "configuration-$h.toml" | sort | head -n 1)
+            [[ -n "$conf" ]] || conf=$(find /opt/kata -name "configuration-$h*.toml" | sort | head -n 1)
+            [[ -n "$conf" ]] || { echo "::warning::no configuration for $h"; continue; }
+            echo "kata-$h: $shim with $conf" | tee -a "$OUT/versions.txt"
+            printf '#!/bin/bash\nKATA_CONF_FILE=%s exec %s "$@"\n' "$conf" "$shim" \
               | sudo tee "/usr/local/bin/containerd-shim-kata-$h-v2" >/dev/null
             sudo chmod 0755 "/usr/local/bin/containerd-shim-kata-$h-v2"
           done
