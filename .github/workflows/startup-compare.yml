@@ -1,9 +1,9 @@
-name: Session start compared (pods, Kata, Firecracker)
+name: Session start compared (containers, Kata, Firecracker)
 
 # One job on one hosted x86 runner, so every arm shares the machine:
-#   boot only:        runc pod, Kata pods (qemu, clh), Firecracker microVM
-#   boot + prepare:   the same pods, Firecracker cold, Firecracker from a disk the prepare already ran on
-# Every arm starts from one image (node:22-bookworm plus iproute2). Firecracker arms run first, before k3s exists.
+#   boot only:        a container (runc), Kata containers (qemu, clh), a Firecracker microVM
+#   boot + prepare:   the same containers, Firecracker cold, Firecracker from a disk the prepare already ran on
+# Every arm starts from one image (node:22-bookworm plus iproute2). Firecracker arms run first.
 # Snapshot restore is lab.yml's job (about 79 ms there) and is not repeated here. Not yet run.
 
 on:
@@ -24,14 +24,12 @@ on:
       install:
         description: "Dependency install the prepare runs in the clone."
         default: "npm ci --no-audit --no-fund --ignore-scripts"
-      kata_runtimes:
-        description: "Kata RuntimeClasses to compare (kata-fc needs devmapper, not set up here)."
-        default: "kata-qemu,kata-clh"
+      kata_hypervisors:
+        description: "Kata hypervisors to compare, space separated (fc needs a devmapper snapshotter, not set up here)."
+        default: "qemu clh"
       kata_version:
         description: "Kata release tag; empty takes the latest and records it."
         default: ""
-      k3s_version:
-        default: "v1.31.4+k3s1"
 
 permissions:
   contents: read
@@ -153,42 +151,46 @@ jobs:
             "$W/vmlinux" "$W/boot.ext4" "$W/cold.ext4" "$W/prepared.ext4"
           sudo chown -R "$USER" "$OUT"
 
-      - name: Install k3s
-        run: |
-          set -euo pipefail
-          # The script is unpinned; the binary is pinned by INSTALL_K3S_VERSION and checked against its sha256 file.
-          # kata-deploy adds its runtimes as containerd drop-ins and refuses a config that does not import them. k3s
-          # renders its config from this template when it starts; `imports` is top-level, so it goes before the base.
-          d=/var/lib/rancher/k3s/agent/etc/containerd
-          sudo mkdir -p "$d/config.toml.d"
-          printf 'imports = ["%s/config.toml.d/*.toml"]\n{{ template "base" . }}\n' "$d" | sudo tee "$d/config.toml.tmpl"
-          curl -fsSL https://get.k3s.io | INSTALL_K3S_VERSION="${{ inputs.k3s_version }}" sh -s - \
-            --disable traefik --disable metrics-server --write-kubeconfig-mode 644
-          mkdir -p ~/.kube && cp /etc/rancher/k3s/k3s.yaml ~/.kube/config
-          kubectl wait --for=condition=Ready node --all --timeout=180s
-
-      - name: Install Kata with kata-deploy
+      - name: Install Kata from its release tarball
         run: |
           set -euo pipefail
           v="${{ inputs.kata_version }}"
-          [[ -n "$v" ]] || v=$(curl -fsSL https://api.github.com/repos/kata-containers/kata-containers/releases/latest | jq -r .tag_name)
-          echo "Kata $v" | tee -a "$OUT/versions.txt"
-          helm install kata-deploy oci://ghcr.io/kata-containers/kata-deploy-charts/kata-deploy \
-            --version "$v" --namespace kube-system --set k8sDistribution=k3s --wait --timeout 15m
-          kubectl wait --for=condition=Ready node --all --timeout=300s
-          for _ in $(seq 1 60); do kubectl get runtimeclass kata-qemu >/dev/null 2>&1 && break; sleep 5; done
-          kubectl get runtimeclass
+          api=https://api.github.com/repos/kata-containers/kata-containers/releases
+          if [[ -n "$v" ]]; then rel=$(curl -fsSL "$api/tags/$v"); else rel=$(curl -fsSL "$api/latest"); fi
+          v=$(jq -r .tag_name <<<"$rel")
+          url=$(jq -r '.assets[].browser_download_url | select(test("kata-static-.*-amd64\\.tar\\.(xz|zst)$"))' <<<"$rel" | head -n 1)
+          [[ -n "$url" ]] || { echo "::error::no amd64 static tarball in Kata $v"; exit 1; }
+          cd "$W" && curl -fsSLO "$url" && f=$(basename "$url")
+          sum=$(jq -r --arg f "$f" '.assets[] | select(.name == ($f + ".sha256") or .name == ($f + ".sha256sum")) | .browser_download_url' <<<"$rel" | head -n 1)
+          if [[ -n "$sum" ]]; then curl -fsSL "$sum" | awk '{print $1"  '"$f"'"}' | sha256sum -c; else echo "no published checksum; sha256 $(sha256sum "$f" | cut -c1-64)"; fi
+          case "$f" in *.zst) sudo tar -C / --use-compress-program=unzstd -xf "$f" ;; *) sudo tar -C / -xJf "$f" ;; esac
+          echo "Kata $v ($f)" | tee -a "$OUT/versions.txt"
+          # One shim per hypervisor, as kata-deploy makes them: Docker resolves io.containerd.kata-<h>.v2 to
+          # containerd-shim-kata-<h>-v2 on PATH, and the wrapper points Kata at that hypervisor's configuration.
+          for h in qemu clh; do
+            conf=/opt/kata/share/defaults/kata-containers/configuration-$h.toml
+            [[ -f "$conf" ]] || { echo "::warning::no $conf"; continue; }
+            printf '#!/bin/bash\nKATA_CONF_FILE=%s exec /opt/kata/bin/containerd-shim-kata-v2 "$@"\n' "$conf" \
+              | sudo tee "/usr/local/bin/containerd-shim-kata-$h-v2" >/dev/null
+            sudo chmod 0755 "/usr/local/bin/containerd-shim-kata-$h-v2"
+          done
 
-      - name: Load the shared image into k3s
-        run: docker save lab-base:1 | sudo k3s ctr -n k8s.io images import -
+      - name: Kata smoke (the guest kernel differs from the host's)
+        continue-on-error: true
+        run: |
+          echo "host $(uname -r)"
+          for h in qemu clh; do echo "kata-$h guest: $(docker run --rm --runtime io.containerd.kata-$h.v2 --entrypoint uname lab-base:1 -r 2>&1 | tail -n 3)"; done
 
-      - name: Pod arms
-        run: python3 compare_driver.py pods "$OUT" "${{ inputs.boot_runs }}" "${{ inputs.prep_runs }}" "runc,${{ inputs.kata_runtimes }}" "$PREPARE"
+      - name: Container arms
+        run: |
+          rts="runc"
+          for h in ${{ inputs.kata_hypervisors }}; do rts="$rts,io.containerd.kata-$h.v2"; done
+          python3 compare_driver.py containers "$OUT" "${{ inputs.boot_runs }}" "${{ inputs.prep_runs }}" "$rts" "$PREPARE"
 
       - name: Report
         if: always()
         env:
-          LAB_HOST_FACTS: "Host: ${{ steps.facts.outputs.facts }}; Firecracker ${{ env.FIRECRACKER }}; k3s ${{ inputs.k3s_version }}; prepare: ${{ inputs.repo }}@${{ inputs.ref }}, `${{ inputs.install }}`"
+          LAB_HOST_FACTS: "Host: ${{ steps.facts.outputs.facts }}; Firecracker ${{ env.FIRECRACKER }}; prepare: ${{ inputs.repo }}@${{ inputs.ref }}, `${{ inputs.install }}`"
         run: |
           python3 compare_driver.py report "$OUT"
           cat "$OUT/versions.txt" "$OUT/summary.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true

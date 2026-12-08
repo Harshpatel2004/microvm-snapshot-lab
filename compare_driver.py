@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""Session start compared: a k8s pod (runc), a Kata pod, and a Firecracker microVM cold or from a prepared disk.
+"""Session start compared: a container (runc), a Kata container, and a Firecracker microVM cold or from a prepared disk.
 
 Standard library only. Three subcommands, run in this order by .github/workflows/startup-compare.yml:
 
-    sudo python3 compare_driver.py fc   <out> <boot runs> <prep runs> <kernel> <boot.ext4> <cold.ext4> <prepared.ext4>
-    python3      compare_driver.py pods <out> <boot runs> <prep runs> <runtime>[,<runtime>...] <prepare cmd>
-    python3      compare_driver.py report <out>
+    sudo python3 compare_driver.py fc         <out> <boot runs> <prep runs> <kernel> <boot.ext4> <cold.ext4> <prepared.ext4>
+    python3      compare_driver.py containers <out> <boot runs> <prep runs> <runtime>[,<runtime>...] <prepare cmd>
+    python3      compare_driver.py report     <out>
 
-"boot" runs a guest or pod that only says it is up. "prep" runs the workspace prepare (clone a repository, install its
-dependencies), the work a session does before its agent starts. A prepared disk already holds that work, so its run
-only fetches the ref and checks the install is there: the best case for a prepared disk, with no staleness.
+"boot" runs a guest or container that only says it is up. "prep" runs the workspace prepare (clone a repository,
+install its dependencies), the work a session does before its agent starts. A prepared disk already holds that work, so
+its run only fetches the ref and checks the install is there: the best case for a prepared disk, with no staleness.
 
-Each arm is timed from the start request (firecracker spawned, `kubectl apply` returned) to the guest's or pod's
-`LAB_READY`. The per-session copy of a Firecracker root disk is timed apart, since a host with reflinks makes it free and
+Containers run through Docker: `runc` is Docker's default runtime, any other name is a Docker runtime the workflow
+resolves to a Kata shim (io.containerd.kata-qemu.v2 runs containerd-shim-kata-qemu-v2 from PATH). Kubernetes is left out on purpose; it adds the same overhead to a runc pod and a Kata pod.
+
+Every arm is timed from the start request (firecracker or `docker run` spawned) to the `LAB_READY` line the guest or
+container prints. The per-VM copy of a Firecracker root disk is timed apart, since a host with reflinks makes it free and
 this runner's ext4 does not.
 """
 
@@ -24,8 +27,7 @@ import subprocess
 import sys
 import time
 
-NS = "startup-lab"
-POD_IMAGE = "docker.io/library/lab-base:1"
+IMAGE = "lab-base:1"
 TIMEOUT_S = 900
 VCPUS, MEM_MIB = 2, 2048
 BOOT_ARGS = "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw init=/init"
@@ -35,32 +37,14 @@ def ms(t0, t1):
     return round((t1 - t0) * 1000)
 
 
-# --- Firecracker -------------------------------------------------------------------------------------------------
-
-
-def fc_once(out, kernel, src_disk, tag):
-    """Copy the disk, boot it, return (copy_ms, ready_ms or None, last console lines)."""
-    disk = os.path.join(out, "vm-disk.ext4")
-    t = time.monotonic()
-    subprocess.run(["cp", "--sparse=always", src_disk, disk], check=True)
-    copy_ms = ms(t, time.monotonic())
-    cfg = {
-        "boot-source": {"kernel_image_path": kernel, "boot_args": BOOT_ARGS},
-        "drives": [{"drive_id": "root", "path_on_host": disk, "is_root_device": True, "is_read_only": False}],
-        "machine-config": {"vcpu_count": VCPUS, "mem_size_mib": MEM_MIB},
-        "network-interfaces": [{"iface_id": "eth0", "guest_mac": "06:00:AC:10:00:02", "host_dev_name": "tap0"}],
-    }
-    cfg_path = os.path.join(out, "vm.json")
-    with open(cfg_path, "w") as f:
-        json.dump(cfg, f)
+def until_ready(argv, kill_after):
+    """Spawn argv, return (ms to the LAB_READY line or None, last output lines). Kill it after READY or wait for it."""
     t0 = time.monotonic()
-    p = subprocess.Popen(["firecracker", "--no-api", "--config-file", cfg_path], stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, text=True, bufsize=1)
+    p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
     sel = selectors.DefaultSelector()
     sel.register(p.stdout, selectors.EVENT_READ)
     tail, ready = [], None
-    deadline = t0 + TIMEOUT_S
-    while time.monotonic() < deadline:
+    while time.monotonic() < t0 + TIMEOUT_S:
         if not sel.select(timeout=1):
             if p.poll() is not None:
                 break
@@ -74,22 +58,48 @@ def fc_once(out, kernel, src_disk, tag):
             break
         if "LAB_FAILED" in line:
             break
-    p.kill()
-    p.wait()
+    if kill_after or ready is None:
+        p.kill()
+    try:
+        p.wait(timeout=120)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+    return ready, tail
+
+
+# --- Firecracker -------------------------------------------------------------------------------------------------
+
+
+def fc_once(out, kernel, src_disk):
+    disk = os.path.join(out, "vm-disk.ext4")
+    t = time.monotonic()
+    subprocess.run(["cp", "--sparse=always", src_disk, disk], check=True)
+    copy_ms = ms(t, time.monotonic())
+    cfg = {
+        "boot-source": {"kernel_image_path": kernel, "boot_args": BOOT_ARGS},
+        "drives": [{"drive_id": "root", "path_on_host": disk, "is_root_device": True, "is_read_only": False}],
+        "machine-config": {"vcpu_count": VCPUS, "mem_size_mib": MEM_MIB},
+        "network-interfaces": [{"iface_id": "eth0", "guest_mac": "06:00:AC:10:00:02", "host_dev_name": "tap0"}],
+    }
+    cfg_path = os.path.join(out, "vm.json")
+    with open(cfg_path, "w") as f:
+        json.dump(cfg, f)
+    ready, tail = until_ready(["firecracker", "--no-api", "--config-file", cfg_path], kill_after=True)
     os.remove(disk)
-    print(f"fc {tag}: copy {copy_ms} ms, ready {ready} ms", flush=True)
     return copy_ms, ready, tail
 
 
 def fc(out, boot_runs, prep_runs, kernel, boot_disk, cold_disk, prepared_disk):
     # Each disk's /init runs one command, baked in when the workflow built it: `true`, the prepare, or the check.
-    arms = [("boot", "fc", boot_disk, boot_runs), ("prep", "fc-cold", cold_disk, prep_runs),
-            ("prep", "fc-prepared-disk", prepared_disk, prep_runs)]
+    arms = [("boot", "Firecracker", boot_disk, boot_runs), ("prep", "Firecracker, cold", cold_disk, prep_runs),
+            ("prep", "Firecracker, prepared disk", prepared_disk, prep_runs)]
     results = []
     for mode, name, disk, runs in arms:
         r = {"mode": mode, "arm": name, "ms": [], "copy_ms": [], "failed": None}
         for i in range(runs):
-            copy_ms, ready, tail = fc_once(out, kernel, disk, f"{name}-{i}")
+            copy_ms, ready, tail = fc_once(out, kernel, disk)
+            print(f"{mode} {name} {i}: copy {copy_ms} ms, ready {ready} ms", flush=True)
             if ready is None:
                 r["failed"] = "\n".join(tail)
                 break
@@ -99,57 +109,33 @@ def fc(out, boot_runs, prep_runs, kernel, boot_disk, cold_disk, prepared_disk):
     save(out, "fc.json", results)
 
 
-# --- Pods --------------------------------------------------------------------------------------------------------
+# --- Containers --------------------------------------------------------------------------------------------------
 
 
-def kubectl(*args, stdin=None, check=True):
-    return subprocess.run(["kubectl", *args], input=stdin, text=True, capture_output=True, check=check)
-
-
-def pod_manifest(name, runtime, cmd):
-    spec = {
-        "restartPolicy": "Never",
-        "terminationGracePeriodSeconds": 0,
-        "containers": [{
-            "name": "c", "image": POD_IMAGE, "imagePullPolicy": "IfNotPresent",
-            "command": ["sh", "-c", f"{cmd} && echo LAB_READY"],
-            "resources": {"limits": {"cpu": str(VCPUS), "memory": f"{MEM_MIB}Mi"}},
-        }],
-    }
+def container_once(runtime, cmd):
+    argv = ["docker", "run", "--rm", f"--cpus={VCPUS}", f"--memory={MEM_MIB}m"]
     if runtime != "runc":
-        spec["runtimeClassName"] = runtime
-    return json.dumps({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": NS}, "spec": spec})
+        argv.append(f"--runtime={runtime}")
+    argv += ["--entrypoint", "sh", IMAGE, "-c", f"{cmd} && echo LAB_READY"]
+    return until_ready(argv, kill_after=False)
 
 
-def pod_once(name, runtime, cmd):
-    t0 = time.monotonic()
-    kubectl("apply", "-f", "-", stdin=pod_manifest(name, runtime, cmd))
-    r = kubectl("wait", "-n", NS, "--for=jsonpath={.status.phase}=Succeeded", f"pod/{name}",
-                f"--timeout={TIMEOUT_S}s", check=False)
-    t1 = time.monotonic()
-    why = None
-    if r.returncode != 0:
-        why = kubectl("logs", "-n", NS, name, "--tail=20", check=False).stdout
-        why += kubectl("describe", "pod", "-n", NS, name, check=False).stdout[-2000:]
-    kubectl("delete", "pod", "-n", NS, name, "--grace-period=0", "--force", "--wait=true", check=False)
-    print(f"pod {name}: {ms(t0, t1)} ms{' FAILED' if why else ''}", flush=True)
-    return (None, why) if why else (ms(t0, t1), None)
-
-
-def pods(out, boot_runs, prep_runs, runtimes, prepare):
-    kubectl("create", "namespace", NS, check=False)
+def containers(out, boot_runs, prep_runs, runtimes, prepare):
     results = []
     for mode, cmd, runs in (("boot", "true", boot_runs), ("prep", prepare, prep_runs)):
         for rt in runtimes:
-            r = {"mode": mode, "arm": rt, "ms": [], "copy_ms": [], "failed": None}
+            # A Kata runtime is named as its shim, io.containerd.kata-<hypervisor>.v2.
+            label = "Container (runc)" if rt == "runc" else f"Kata container ({rt.split('.')[2]})"
+            r = {"mode": mode, "arm": label, "ms": [], "copy_ms": [], "failed": None}
             for i in range(runs):
-                t, why = pod_once(f"{mode}-{rt}-{i}", rt, cmd)
-                if t is None:
-                    r["failed"] = why
+                ready, tail = container_once(rt, cmd)
+                print(f"{mode} {label} {i}: ready {ready} ms", flush=True)
+                if ready is None:
+                    r["failed"] = "\n".join(tail)
                     break
-                r["ms"].append(t)
+                r["ms"].append(ready)
             results.append(r)
-    save(out, "pods.json", results)
+    save(out, "containers.json", results)
 
 
 # --- Report ------------------------------------------------------------------------------------------------------
@@ -172,14 +158,15 @@ def row(r):
 
 def report(out):
     results = []
-    for name in ("fc.json", "pods.json"):
+    for name in ("fc.json", "containers.json"):
         p = os.path.join(out, name)
         if os.path.exists(p):
-            results += json.load(open(p))
+            with open(p) as f:
+                results += json.load(f)
     facts = os.environ.get("LAB_HOST_FACTS", "")
-    lines = ["# Session start: pods, Kata and Firecracker", "", facts, "",
-             f"Every guest and pod is limited to {VCPUS} vCPU and {MEM_MIB} MiB (a Kata pod's VM gets its default on "
-             "top). First is the first run of the arm; median and max are over the rest. Times in ms.", ""]
+    lines = ["# Session start: containers, Kata and Firecracker", "", facts, "",
+             f"Every guest and container is limited to {VCPUS} vCPU and {MEM_MIB} MiB. First is the first run of the "
+             "arm; median and max are over the rest. Times in ms.", ""]
     for mode, title in (("boot", "Boot only: up and reporting"), ("prep", "Boot plus workspace prepare")):
         lines += [f"## {title}", "", "| arm | n | first | median | max | disk copy (ms) |", "|---|---|---|---|---|---|"]
         lines += [row(r) for r in results if r["mode"] == mode]
@@ -198,8 +185,8 @@ def main():
     os.makedirs(out, exist_ok=True)
     if cmd == "fc":
         fc(out, int(sys.argv[3]), int(sys.argv[4]), *sys.argv[5:9])
-    elif cmd == "pods":
-        pods(out, int(sys.argv[3]), int(sys.argv[4]), sys.argv[5].split(","), sys.argv[6])
+    elif cmd == "containers":
+        containers(out, int(sys.argv[3]), int(sys.argv[4]), sys.argv[5].split(","), sys.argv[6])
     elif cmd == "report":
         report(out)
     else:
