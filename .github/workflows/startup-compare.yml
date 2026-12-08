@@ -26,7 +26,7 @@ on:
         default: "npm ci --no-audit --no-fund --ignore-scripts"
       kata_hypervisors:
         description: "Kata hypervisors to compare, space separated (fc needs a devmapper snapshotter, not set up here)."
-        default: "qemu clh"
+        default: "default qemu clh"
       kata_version:
         description: "Kata release tag; empty takes the latest and records it."
         default: ""
@@ -171,13 +171,19 @@ jobs:
           [[ -n "$shim" ]] || { echo "::error::no containerd-shim-kata-v2 under /opt/kata"; exit 1; }
           # One shim per hypervisor, as kata-deploy makes them: Docker resolves io.containerd.kata-<h>.v2 to
           # containerd-shim-kata-<h>-v2 on PATH, and the wrapper points Kata at that hypervisor's configuration.
-          for h in qemu clh; do
-            conf=$(find /opt/kata -name "configuration-$h.toml" | sort | head -n 1)
-            [[ -n "$conf" ]] || conf=$(find /opt/kata -name "configuration-$h*.toml" | sort | head -n 1)
-            [[ -n "$conf" ]] || { echo "::warning::no configuration for $h"; continue; }
-            echo "kata-$h: $shim with $conf" | tee -a "$OUT/versions.txt"
-            printf '#!/bin/bash\nKATA_CONF_FILE=%s exec %s "$@"\n' "$conf" "$shim" \
-              | sudo tee "/usr/local/bin/containerd-shim-kata-$h-v2" >/dev/null
+          # Kata 4's runtime-rs accepts only its own shipped files; take the plain one per hypervisor, not a variant
+          # (coco-dev, azure, nvidia). "default" runs the shim with no override, on whatever configuration.toml names.
+          grep -m1 -E '^\[hypervisor\.' /opt/kata/share/defaults/kata-containers/runtime-rs/configuration.toml | sed 's/^/default hypervisor: /' | tee -a "$OUT/versions.txt" || true
+          for h in ${{ inputs.kata_hypervisors }}; do
+            if [[ "$h" == default ]]; then
+              printf '#!/bin/bash\nexec %s "$@"\n' "$shim" | sudo tee /usr/local/bin/containerd-shim-kata-default-v2 >/dev/null
+            else
+              conf=$(find /opt/kata -name "configuration-$h-runtime-rs.toml" -o -name "configuration-$h.toml" | sort | head -n 1)
+              [[ -n "$conf" ]] || { echo "::warning::no plain configuration for $h"; continue; }
+              echo "kata-$h: $conf" | tee -a "$OUT/versions.txt"
+              printf '#!/bin/bash\nKATA_CONF_FILE=%s exec %s "$@"\n' "$conf" "$shim" \
+                | sudo tee "/usr/local/bin/containerd-shim-kata-$h-v2" >/dev/null
+            fi
             sudo chmod 0755 "/usr/local/bin/containerd-shim-kata-$h-v2"
           done
 
@@ -185,7 +191,7 @@ jobs:
         continue-on-error: true
         run: |
           echo "host $(uname -r)"
-          for h in qemu clh; do echo "kata-$h guest: $(docker run --rm --runtime io.containerd.kata-$h.v2 --entrypoint uname lab-base:1 -r 2>&1 | tail -n 3)"; done
+          for h in ${{ inputs.kata_hypervisors }}; do echo "kata-$h guest: $(docker run --rm --runtime io.containerd.kata-$h.v2 --entrypoint uname lab-base:1 -r 2>&1 | tail -n 3)"; done
 
       - name: Container arms
         run: |
